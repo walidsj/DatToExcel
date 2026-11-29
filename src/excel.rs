@@ -187,7 +187,13 @@ pub fn cell_value<'a>(raw: &'a str, resolved: Resolved, profile: &ColumnProfile)
     let parsed = match resolved {
         Resolved::Text => None,
         Resolved::Integer | Resolved::Decimal(_) | Resolved::Currency(_) => {
-            parse_number(raw, sep).map(|n| CellValue::Number(n.value))
+            parse_number(raw, sep)
+                .map(|n| CellValue::Number(n.value))
+                .or_else(|| {
+                    parse_date(raw, profile.date_order, true)
+                        .and_then(|date| excel_datetime(&date))
+                        .map(|date| CellValue::Number(date.to_excel()))
+                })
         }
         Resolved::Percentage(_) => parse_percentage(raw, sep, false).map(|n| CellValue::Number(n.value)),
         Resolved::Date | Resolved::DateTime { .. } => {
@@ -551,5 +557,17 @@ mod tests {
         };
         assert_eq!(cell_value("x", Resolved::Integer, &p), CellValue::Text("x"));
         assert_eq!(cell_value("1,234", Resolved::Integer, &p), CellValue::Number(1234.0));
+    }
+
+    #[test]
+    fn number_converts_dates_to_excel_serials() {
+        for raw in ["31-12-2025", "31/12/2025"] {
+            let table = parse_bytes(format!("{raw}\n").as_bytes()).unwrap();
+            let profile = profile_table(&table)[0];
+            let resolved = resolve(ColumnType::Number, &profile);
+
+            assert_eq!(resolved, Resolved::Integer);
+            assert_eq!(cell_value(raw, resolved, &profile), CellValue::Number(46022.0));
+        }
     }
 }
