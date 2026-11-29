@@ -9,8 +9,8 @@ use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Separator {
-    Auto,
     #[default]
+    Auto,
     Pipe,
     Tab,
     Semicolon,
