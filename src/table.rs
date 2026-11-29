@@ -7,6 +7,40 @@
 use std::fs;
 use std::path::Path;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Separator {
+    Auto,
+    #[default]
+    Pipe,
+    Tab,
+    Semicolon,
+    Comma,
+}
+
+impl Separator {
+    pub const ALL: [Self; 5] = [Self::Auto, Self::Pipe, Self::Tab, Self::Semicolon, Self::Comma];
+
+    fn as_char(self) -> Option<char> {
+        match self {
+            Self::Auto => None,
+            Self::Pipe => Some('|'),
+            Self::Tab => Some('\t'),
+            Self::Semicolon => Some(';'),
+            Self::Comma => Some(','),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Otomatis",
+            Self::Pipe => "Pipe (|)",
+            Self::Tab => "Tab",
+            Self::Semicolon => "Titik koma (;)",
+            Self::Comma => "Koma (,)",
+        }
+    }
+}
+
 pub struct Table {
     text: String,
     /// Rentang byte setiap sel di `text`.
@@ -84,14 +118,32 @@ pub fn read_table(path: &Path) -> Result<Table, String> {
     parse_owned(bytes)
 }
 
+pub fn read_table_with_separator(path: &Path, separator: Separator) -> Result<Table, String> {
+    let bytes = fs::read(path).map_err(|error| format!("Tidak dapat membaca file: {error}"))?;
+    parse_owned_with_separator(bytes, separator)
+}
+
 #[cfg(test)]
 pub fn parse_bytes(bytes: &[u8]) -> Result<Table, String> {
     parse_owned(bytes.to_vec())
 }
 
+#[cfg(test)]
+fn parse_bytes_with_separator(bytes: &[u8], separator: Separator) -> Result<Table, String> {
+    parse_owned_with_separator(bytes.to_vec(), separator)
+}
+
 pub fn parse_owned(bytes: Vec<u8>) -> Result<Table, String> {
+    parse_decoded(bytes, None)
+}
+
+fn parse_owned_with_separator(bytes: Vec<u8>, separator: Separator) -> Result<Table, String> {
+    parse_decoded(bytes, Some(separator))
+}
+
+fn parse_decoded(bytes: Vec<u8>, separator: Option<Separator>) -> Result<Table, String> {
     let (content, encoding) = decode_text(bytes)?;
-    let (delimiter, has_terminator) = sniff_delimiter(&content);
+    let (delimiter, has_terminator) = sniff_delimiter(&content, separator);
 
     let mut table = Table::new(delimiter, encoding);
 
@@ -255,27 +307,32 @@ fn parse_content(
 /// Tentukan delimiter dari sampel baris. Prioritas: `|`, tab, `;`, `,`;
 /// kandidat pertama yang muncul di >= 80% record dipilih.
 /// Juga mendeteksi apakah setiap baris diakhiri delimiter (`a|b|`).
-fn sniff_delimiter(content: &str) -> (char, bool) {
+fn sniff_delimiter(content: &str, separator: Option<Separator>) -> (char, bool) {
     let mut end = content.len().min(256 * 1024);
     while !content.is_char_boundary(end) {
         end -= 1;
     }
     let head = &content[..end];
 
-    let mut chosen = '|';
+    let chosen = if let Some(delimiter) = separator.and_then(Separator::as_char) {
+        delimiter
+    } else {
+        let mut chosen = '|';
 
-    for candidate in ['|', '\t', ';', ','] {
-        let records = sample_records(head, candidate != '|');
-        let with = records
-            .iter()
-            .filter(|record| count_outside_quotes(record, candidate, candidate != '|') > 0)
-            .count();
+        for candidate in ['|', '\t', ';', ','] {
+            let records = sample_records(head, candidate != '|');
+            let with = records
+                .iter()
+                .filter(|record| count_outside_quotes(record, candidate, candidate != '|') > 0)
+                .count();
 
-        if !records.is_empty() && with * 10 >= records.len() * 8 {
-            chosen = candidate;
-            break;
+            if !records.is_empty() && with * 10 >= records.len() * 8 {
+                chosen = candidate;
+                break;
+            }
         }
-    }
+        chosen
+    };
 
     let records = sample_records(head, chosen != '|');
     let terminated = records.iter().filter(|r| r.ends_with(chosen)).count();
@@ -464,6 +521,23 @@ mod tests {
         let table = parse_bytes(b"a;1,5\nb;2,25\n").unwrap();
         assert_eq!(table.delimiter, ';');
         assert_eq!(table.cell(1, 1), "2,25");
+    }
+
+    #[test]
+    fn selected_separator_overrides_detection() {
+        let table = parse_bytes_with_separator(b"a|b,c\n1|2,3\n", Separator::Comma).unwrap();
+        assert_eq!(table.delimiter, ',');
+        assert_eq!(table.columns(), 2);
+        assert_eq!(table.cell(0, 0), "a|b");
+        assert_eq!(table.cell(1, 1), "3");
+    }
+
+    #[test]
+    fn auto_separator_detects_delimiter() {
+        let table = parse_bytes_with_separator(b"a,b\n1,2\n", Separator::Auto).unwrap();
+        assert_eq!(table.delimiter, ',');
+        assert_eq!(table.columns(), 2);
+        assert_eq!(table.cell(1, 1), "2");
     }
 
     #[test]

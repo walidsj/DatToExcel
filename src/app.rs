@@ -15,7 +15,7 @@ use eframe::egui::{
 use rfd::FileDialog;
 
 use crate::excel::{self, CellValue, ColumnType, Resolved};
-use crate::table::{Table, read_table};
+use crate::table::{Separator, Table, read_table_with_separator};
 use crate::value::{ColumnProfile, profile_table};
 
 // ============================================================
@@ -226,8 +226,8 @@ pub struct DatFile {
 }
 
 impl DatFile {
-    fn load(path: PathBuf) -> Result<Self, String> {
-        let table = read_table(&path)?;
+    fn load(path: PathBuf, separator: Separator) -> Result<Self, String> {
+        let table = read_table_with_separator(&path, separator)?;
         let profiles = profile_table(&table);
         let header = excel::has_header(&profiles);
         let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -288,6 +288,7 @@ enum Message {
 pub struct App {
     files: Vec<FileSlot>,
     selected: usize,
+    separator: Separator,
     column_types: Vec<ColumnType>,
     preview_rows: usize,
     output_dir: Option<PathBuf>,
@@ -305,6 +306,7 @@ impl Default for App {
         Self {
             files: Vec::new(),
             selected: 0,
+            separator: Separator::default(),
             column_types: Vec::new(),
             preview_rows: 50,
             output_dir: None,
@@ -377,9 +379,10 @@ impl App {
             });
 
             let tx = self.tx.clone();
+            let separator = self.separator;
 
             thread::spawn(move || {
-                let message = match DatFile::load(path.clone()) {
+                let message = match DatFile::load(path.clone(), separator) {
                     Ok(file) => Message::Loaded(Arc::new(file)),
                     Err(error) => Message::LoadFailed { path, error },
                 };
@@ -807,7 +810,31 @@ impl App {
 
     fn files_card(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
-            section_title(ui, "File sumber", Some("Pilih atau seret file .dat, .txt, .csv"));
+            section_title(ui, "File sumber", Some("Pilih separator, lalu pilih atau seret file."));
+
+            ui.horizontal(|ui| {
+                ui.label("Separator");
+                ui.add_enabled_ui(self.files.is_empty() && !self.converting, |ui| {
+                    egui::ComboBox::from_id_salt("file_separator")
+                        .selected_text(self.separator.label())
+                        .show_ui(ui, |ui| {
+                            for separator in Separator::ALL {
+                                ui.selectable_value(
+                                    &mut self.separator,
+                                    separator,
+                                    separator.label(),
+                                );
+                            }
+                        });
+                });
+            });
+            if !self.files.is_empty() {
+                ui.label(
+                    RichText::new("Kosongkan daftar file untuk mengubah separator.")
+                        .small()
+                        .color(palette::MUTED),
+                );
+            }
 
             ui.horizontal(|ui| {
                 if ui
