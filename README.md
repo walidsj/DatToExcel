@@ -6,6 +6,10 @@ DatToExcel is a native desktop application built with Rust that helps users conv
 
 It provides a graphical interface for selecting source files, previewing data, configuring column data types, and exporting the results to Excel.
 
+
+<img width="1312" height="924" alt="image" src="https://github.com/user-attachments/assets/4e50772a-a614-4913-a199-7800830aadbe" />
+
+
 ## Features
 
 - **DAT to Excel conversion** — Convert pipe-delimited `.dat` files into `.xlsx` workbooks.
