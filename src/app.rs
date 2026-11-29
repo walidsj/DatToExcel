@@ -394,6 +394,10 @@ impl App {
     fn remove_file(&mut self, index: usize) {
         let removed = self.files.remove(index);
 
+        if self.files.is_empty() {
+            self.separator = Separator::Auto;
+        }
+
         if self.selected > index || self.selected >= self.files.len() {
             self.selected = self.selected.saturating_sub(1);
         }
@@ -578,6 +582,15 @@ impl App {
                         continue;
                     };
                     slot.data = Some(Arc::clone(&file));
+                    let detected_separator = Separator::from_char(file.table.delimiter);
+                    self.separator = if self
+                        .ready_files()
+                        .all(|loaded| loaded.table.delimiter == file.table.delimiter)
+                    {
+                        detected_separator.unwrap_or_default()
+                    } else {
+                        Separator::Auto
+                    };
                     let header = if file.header { ", baris judul terdeteksi" } else { "" };
                     self.log(
                         Level::Success,
@@ -849,6 +862,7 @@ impl App {
                 {
                     self.files.clear();
                     self.selected = 0;
+                    self.separator = Separator::Auto;
                     self.sync_column_types();
                     self.log(Level::Info, "Daftar file dikosongkan.");
                 }
@@ -1329,5 +1343,15 @@ mod tests {
 
         assert!(removed > 0, "tombol × tidak pernah menghapus file");
         assert!(selected_other > 0, "klik kartu tidak pernah memilih file");
+    }
+
+    #[test]
+    fn removing_last_source_resets_separator_to_auto() {
+        let mut app = app_with_slots(1);
+        app.separator = Separator::Comma;
+
+        app.remove_file(0);
+
+        assert_eq!(app.separator, Separator::Auto);
     }
 }

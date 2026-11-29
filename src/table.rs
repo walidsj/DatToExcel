@@ -30,6 +30,16 @@ impl Separator {
         }
     }
 
+    pub fn from_char(delimiter: char) -> Option<Self> {
+        match delimiter {
+            '|' => Some(Self::Pipe),
+            '\t' => Some(Self::Tab),
+            ';' => Some(Self::Semicolon),
+            ',' => Some(Self::Comma),
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Otomatis",
@@ -536,6 +546,7 @@ mod tests {
     fn auto_separator_detects_delimiter() {
         let table = parse_bytes_with_separator(b"a,b\n1,2\n", Separator::Auto).unwrap();
         assert_eq!(table.delimiter, ',');
+        assert_eq!(Separator::from_char(table.delimiter), Some(Separator::Comma));
         assert_eq!(table.columns(), 2);
         assert_eq!(table.cell(1, 1), "2");
     }
