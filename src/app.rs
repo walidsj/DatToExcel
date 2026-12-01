@@ -1007,7 +1007,9 @@ impl App {
                         .fill(if self.converting { palette::ACCENT } else { palette::SUCCESS })
                         .animate(self.converting),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Tinggi baris dibatasi agar status tidak turun ke dasar kartu.
+                let row = vec2(ui.available_width(), 18.0);
+                ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("{:.0}%", self.progress * 100.0))
                             .small()
@@ -1236,6 +1238,9 @@ impl App {
             });
         });
 
+        ui.add_space(4.0);
+        ui.separator();
+
         egui::ScrollArea::vertical()
             .id_salt("log")
             .max_height(100.0)
@@ -1253,12 +1258,15 @@ impl App {
                         Level::Warn => ("!", palette::WARN),
                         Level::Error => ("×", palette::ERROR),
                     };
-                    ui.horizontal_wrapped(|ui| {
+                    // Waktu dan ikon di kiri; pesan membungkus di sisa lebar
+                    // sehingga path panjang tidak keluar dari kartu.
+                    ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(RichText::new(&entry.time).monospace().color(palette::MUTED));
                         ui.label(RichText::new(dot).color(color));
                         let text = RichText::new(&entry.text);
-                        ui.label(if entry.level == Level::Error { text.color(palette::ERROR) } else { text });
+                        let text = if entry.level == Level::Error { text.color(palette::ERROR) } else { text };
+                        ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Wrap));
                     });
                 }
             });

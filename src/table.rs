@@ -160,11 +160,14 @@ fn parse_decoded(bytes: Vec<u8>, separator: Option<Separator>) -> Result<Table, 
     if delimiter == '|' {
         // File berpemisah pipa (DAT) tidak memakai kutip: jalur cepat tanpa
         // alokasi per sel, rentang langsung menunjuk ke isi file.
-        parse_plain(&content, delimiter, has_terminator, &mut table)?;
+        let extra = parse_plain(&content, delimiter, has_terminator, &mut table)?;
         table.text = content;
+        // Record yang disambung (backslash di akhir baris) disimpan di belakang isi file.
+        table.text.push_str(&extra);
     } else {
         table.text.reserve(content.len());
-        parse_content(&content, delimiter, has_terminator, true, &mut table)?;
+        let expected = expected_delimiters(sample_records(&content, true).into_iter(), delimiter, true);
+        parse_content(&content, delimiter, has_terminator, true, expected, &mut table)?;
         table.text.shrink_to_fit();
     }
 
@@ -178,40 +181,95 @@ fn parse_decoded(bytes: Vec<u8>, separator: Option<Separator>) -> Result<Table, 
     Ok(table)
 }
 
+/// Jumlah delimiter yang paling umum per record (modus); acuan untuk
+/// mengenali record yang terpotong.
+fn expected_delimiters<'a>(records: impl Iterator<Item = &'a str>, delimiter: char, quotes: bool) -> usize {
+    let mut counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+
+    for record in records {
+        if !record.trim().is_empty() {
+            *counts.entry(count_outside_quotes(record, delimiter, quotes)).or_default() += 1;
+        }
+    }
+
+    counts
+        .into_iter()
+        .max_by_key(|&(delimiters, n)| (n, delimiters))
+        .map(|(delimiters, _)| delimiters)
+        .unwrap_or(0)
+}
+
+/// Baris yang berakhir backslash dan kolomnya belum lengkap: pindah baris
+/// sesudahnya adalah bagian data (hasil export yang meng-escape baris baru),
+/// bukan awal record baru.
+fn continues_record(line: &str, delimiters: usize, expected: usize) -> bool {
+    delimiters < expected && line.trim_end().ends_with('\\')
+}
+
 /// Parser cepat untuk file tanpa kutip: memecah per baris lalu per delimiter.
-fn parse_plain(content: &str, delimiter: char, has_terminator: bool, table: &mut Table) -> Result<(), String> {
+/// Mengembalikan teks tambahan untuk record yang disambung dari beberapa baris;
+/// rentangnya sudah diberi offset sesudah akhir `content`.
+fn parse_plain(content: &str, delimiter: char, has_terminator: bool, table: &mut Table) -> Result<String, String> {
     let base = content.as_ptr() as usize;
-    let offset = |s: &str| s.as_ptr() as usize - base;
 
     // File dengan akhir baris CR saja (format Mac lama).
     let newline = if !content.contains('\n') && content.contains('\r') { '\r' } else { '\n' };
+    let split_lines = || content.split(newline).map(|line| line.strip_suffix('\r').unwrap_or(line));
+
+    let expected = expected_delimiters(split_lines(), delimiter, false);
 
     let estimated_rows = content.len() / 48 + 1;
     table.row_starts.reserve(estimated_rows);
 
-    for line in content.split(newline) {
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    let mut extra = String::new();
+    let mut lines = split_lines().peekable();
+
+    while let Some(line) = lines.next() {
         if line.trim().is_empty() {
             continue;
         }
 
-        let row_start = table.spans.len();
-        for field in line.split(delimiter) {
-            let field = field.trim();
-            let start = offset(field);
-            table.push_span(start, start + field.len())?;
-        }
+        let mut delimiters = line.matches(delimiter).count();
 
-        // Buang satu field kosong terakhir bila file memakai delimiter penutup.
-        let fields = table.spans.len() - row_start;
-        if has_terminator && fields > 1 && table.spans.last().is_some_and(|[a, b]| a == b) {
-            table.spans.pop();
-        }
+        if continues_record(line, delimiters, expected) && lines.peek().is_some() {
+            // Sambung baris berikutnya ke record ini; pindah baris jadi spasi.
+            let mut joined = line.to_string();
+            while continues_record(&joined, delimiters, expected) {
+                let Some(next) = lines.next() else { break };
+                joined.push(' ');
+                joined.push_str(next);
+                delimiters += next.matches(delimiter).count();
+            }
 
-        table.end_row()?;
+            let offset = content.len() + extra.len();
+            push_fields(table, &joined, offset, delimiter, has_terminator)?;
+            extra.push_str(&joined);
+        } else {
+            push_fields(table, line, line.as_ptr() as usize - base, delimiter, has_terminator)?;
+        }
     }
 
-    Ok(())
+    Ok(extra)
+}
+
+/// Tambahkan satu record; `offset` = posisi awal `line` di teks tabel.
+fn push_fields(table: &mut Table, line: &str, offset: usize, delimiter: char, has_terminator: bool) -> Result<(), String> {
+    let line_start = line.as_ptr() as usize;
+    let row_start = table.spans.len();
+
+    for field in line.split(delimiter) {
+        let field = field.trim();
+        let start = offset + (field.as_ptr() as usize - line_start);
+        table.push_span(start, start + field.len())?;
+    }
+
+    // Buang satu field kosong terakhir bila file memakai delimiter penutup.
+    let fields = table.spans.len() - row_start;
+    if has_terminator && fields > 1 && table.spans.last().is_some_and(|[a, b]| a == b) {
+        table.spans.pop();
+    }
+
+    table.end_row()
 }
 
 /// Parser berbasis aliran karakter: mendukung field ber-kutip ("a|b", "a""b")
@@ -221,6 +279,7 @@ fn parse_content(
     delimiter: char,
     has_terminator: bool,
     quotes: bool,
+    expected_delimiters: usize,
     table: &mut Table,
 ) -> Result<(), String> {
     let mut fields: Vec<String> = Vec::new();
@@ -297,6 +356,16 @@ fn parse_content(
                 if c == '\r' && chars.peek() == Some(&'\n') {
                     chars.next();
                 }
+                // Backslash sebelum pindah baris pada record yang belum lengkap:
+                // bagian data, bukan record baru.
+                if !quoted
+                    && fields.len() < expected_delimiters
+                    && field.trim_end().ends_with('\\')
+                    && chars.peek().is_some()
+                {
+                    field.push(' ');
+                    continue;
+                }
                 finish_field(&mut fields, &mut field, &mut quoted);
                 finish_row(&mut fields, &mut line_has_content, table)?;
             }
@@ -330,7 +399,7 @@ fn sniff_delimiter(content: &str, separator: Option<Separator>) -> (char, bool) 
         let mut chosen = '|';
 
         for candidate in ['|', '\t', ';', ','] {
-            let records = sample_records(head, candidate != '|');
+            let records = sniff_records(head, candidate != '|');
             let with = records
                 .iter()
                 .filter(|record| count_outside_quotes(record, candidate, candidate != '|') > 0)
@@ -344,11 +413,22 @@ fn sniff_delimiter(content: &str, separator: Option<Separator>) -> (char, bool) 
         chosen
     };
 
-    let records = sample_records(head, chosen != '|');
+    let records = sniff_records(head, chosen != '|');
     let terminated = records.iter().filter(|r| r.ends_with(chosen)).count();
     let has_terminator = !records.is_empty() && terminated * 10 >= records.len() * 9;
 
     (chosen, has_terminator)
+}
+
+/// Sampel untuk deteksi delimiter: baris yang berakhir backslash (record
+/// terpotong oleh pindah baris di dalam data) tidak diikutkan.
+fn sniff_records(text: &str, quotes: bool) -> Vec<&str> {
+    let mut records = sample_records(text, quotes);
+    let complete = records.iter().filter(|r| !r.ends_with('\\')).count();
+    if complete > 0 {
+        records.retain(|r| !r.ends_with('\\'));
+    }
+    records
 }
 
 /// Hingga 200 record tidak kosong; dengan `quotes`, baris baru di dalam
@@ -517,6 +597,50 @@ mod tests {
                 vec!["a \"b\"\nc", "2"],
             ]
         );
+    }
+
+    #[test]
+    fn backslash_before_newline_continues_record() {
+        // Nilai "KTP\" terpotong export menjadi dua baris.
+        let table = parse_bytes(
+            b"05-12-2025|KTP\\\n 3263|24|40300.0|\n06-12-2025|KTP 1|1|0.0|\n07-12-2025|KTP 2|1|0.0|\n",
+        )
+        .unwrap();
+        assert_eq!(table.rows(), 3);
+        assert_eq!(table.columns(), 4);
+        assert_eq!(table.cell(0, 1), "KTP\\  3263");
+        assert_eq!(table.cell(0, 2), "24");
+        assert_eq!(table.cell(0, 3), "40300.0");
+        assert_eq!(table.cell(1, 1), "KTP 1");
+
+        // Backslash diikuti CRLF dan beberapa baris kosong di dalam nilai.
+        let table = parse_bytes(b"a\\\r\n\\\r\nb|c|d\r\n1|2|3\r\n4|5|6\r\n").unwrap();
+        assert_eq!(table.rows(), 3);
+        assert_eq!(table.cell(0, 0), "a\\ \\ b");
+        assert_eq!(table.cell(0, 2), "d");
+    }
+
+    #[test]
+    fn backslash_kept_when_record_complete() {
+        // Kolom terakhir memang berakhir backslash: record sudah lengkap.
+        let table = parse_bytes(b"a|b|c\\\n1|2|3\n4|5|6\n").unwrap();
+        assert_eq!(table.rows(), 3);
+        assert_eq!(table.cell(0, 2), "c\\");
+        assert_eq!(table.cell(1, 0), "1");
+
+        // Backslash di tengah nilai tidak berpengaruh.
+        let table = parse_bytes(b"A\\B|1\nC|2\n").unwrap();
+        assert_eq!(table.cell(0, 0), "A\\B");
+        assert_eq!(table.rows(), 2);
+    }
+
+    #[test]
+    fn backslash_continuation_in_csv() {
+        let table = parse_bytes(b"nama;nilai\nJL. A\\\nB;5\nC;6\n").unwrap();
+        assert_eq!(table.delimiter, ';');
+        assert_eq!(table.rows(), 3);
+        assert_eq!(table.cell(1, 0), "JL. A\\ B");
+        assert_eq!(table.cell(1, 1), "5");
     }
 
     #[test]
