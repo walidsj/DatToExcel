@@ -214,6 +214,13 @@ fn parse_plain(content: &str, delimiter: char, has_terminator: bool, table: &mut
 
     // File dengan akhir baris CR saja (format Mac lama).
     let newline = if !content.contains('\n') && content.contains('\r') { '\r' } else { '\n' };
+
+    // Record diakhiri delimiter (`a|b|`) = format UNLOAD Informix, yang
+    // memakai backslash sebagai karakter escape.
+    if has_terminator {
+        return parse_escaped(content, delimiter, newline, table);
+    }
+
     let split_lines = || content.split(newline).map(|line| line.strip_suffix('\r').unwrap_or(line));
 
     let expected = expected_delimiters(split_lines(), delimiter, false);
@@ -250,6 +257,88 @@ fn parse_plain(content: &str, delimiter: char, has_terminator: bool, table: &mut
     }
 
     Ok(extra)
+}
+
+/// Parser format UNLOAD Informix: backslash meng-escape karakter berikutnya.
+/// `\\` → `\`, `\|` → `|` (bagian data, bukan pemisah), dan `\` + pindah
+/// baris → pindah baris di dalam data (disimpan sebagai spasi), bukan record
+/// baru. Baris tanpa backslash memakai jalur cepat tanpa salinan.
+fn parse_escaped(content: &str, delimiter: char, newline: char, table: &mut Table) -> Result<String, String> {
+    let mut extra = String::new();
+    let mut fields: Vec<String> = Vec::new();
+    let mut pos = 0;
+
+    table.row_starts.reserve(content.len() / 48 + 1);
+
+    while pos < content.len() {
+        let end = content[pos..].find(newline).map_or(content.len(), |i| pos + i);
+        let raw_line = &content[pos..end];
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+
+        if !line.contains('\\') {
+            if !line.trim().is_empty() {
+                push_fields(table, line, pos, delimiter, true)?;
+            }
+            pos = end + 1;
+            continue;
+        }
+
+        // Record dengan escape: baca sampai pindah baris yang tidak di-escape.
+        fields.clear();
+        let mut field = String::new();
+        let mut next_pos = content.len();
+        let mut chars = content[pos..].char_indices();
+
+        while let Some((i, c)) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    // Escape pada CRLF: lewati CR dan LF sekaligus.
+                    Some((_, '\r')) if newline == '\n' && chars.clone().next().map(|(_, n)| n) == Some('\n') => {
+                        chars.next();
+                        push_line_break(&mut field);
+                    }
+                    Some((_, n)) if n == newline => push_line_break(&mut field),
+                    Some((_, n)) => field.push(n),
+                    None => field.push('\\'),
+                }
+            } else if c == delimiter {
+                fields.push(std::mem::take(&mut field));
+            } else if c == newline {
+                next_pos = pos + i + c.len_utf8();
+                break;
+            } else {
+                field.push(c);
+            }
+        }
+        fields.push(field);
+
+        if fields.len() > 1 || fields.iter().any(|f| !f.trim().is_empty()) {
+            // Buang field kosong sesudah delimiter penutup.
+            if fields.len() > 1 && fields.last().is_some_and(|f| f.trim().is_empty()) {
+                fields.pop();
+            }
+            for value in &fields {
+                let value = value.trim();
+                let start = content.len() + extra.len();
+                extra.push_str(value);
+                table.push_span(start, start + value.len())?;
+            }
+            table.end_row()?;
+        }
+
+        pos = next_pos;
+    }
+
+    Ok(extra)
+}
+
+/// Pindah baris di dalam data disimpan sebagai satu spasi; CR yang
+/// mendahuluinya (baris baru gaya Windows) ikut dibuang.
+fn push_line_break(field: &mut String) {
+    if field.ends_with('\r') {
+        field.pop();
+    }
+    field.push(' ');
 }
 
 /// Tambahkan satu record; `offset` = posisi awal `line` di teks tabel.
@@ -437,11 +526,13 @@ fn sample_records(text: &str, quotes: bool) -> Vec<&str> {
     let mut records = Vec::new();
     let mut start = 0;
     let mut in_quotes = false;
+    // CR di tengah data bukan akhir baris; CR hanya dipakai bila file tidak punya LF.
+    let newline = if !text.contains('\n') && text.contains('\r') { '\r' } else { '\n' };
 
     for (i, c) in text.char_indices() {
         match c {
             '"' if quotes => in_quotes = !in_quotes,
-            '\n' | '\r' if !in_quotes => {
+            c if c == newline && !in_quotes => {
                 let record = text[start..i].trim();
                 if !record.is_empty() {
                     records.push(record);
@@ -515,8 +606,33 @@ fn decode_text(mut bytes: Vec<u8>) -> Result<(String, &'static str), String> {
     // UTF-8 divalidasi tanpa menyalin buffer.
     match String::from_utf8(bytes) {
         Ok(text) => Ok((text, "UTF-8")),
-        Err(error) => Ok((error.into_bytes().iter().map(|&b| cp1252(b)).collect(), "Windows-1252")),
+        Err(error) => Ok(decode_mixed(&error.into_bytes())),
     }
+}
+
+/// File yang hampir seluruhnya UTF-8 tetapi memuat beberapa byte rusak
+/// (mis. karakter UTF-8 terpotong oleh lebar kolom CHAR di database):
+/// urutan UTF-8 yang valid tetap UTF-8, hanya byte rusak yang dibaca sebagai
+/// Windows-1252. File yang memang Windows-1252 dibaca utuh sebagai Windows-1252.
+fn decode_mixed(bytes: &[u8]) -> (String, &'static str) {
+    let mut utf8_chars = 0usize;
+    let mut invalid = 0usize;
+
+    for chunk in bytes.utf8_chunks() {
+        utf8_chars += chunk.valid().chars().filter(|c| !c.is_ascii()).count();
+        invalid += chunk.invalid().len();
+    }
+
+    if utf8_chars <= invalid {
+        return (bytes.iter().map(|&b| cp1252(b)).collect(), "Windows-1252");
+    }
+
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(chunk.invalid().iter().map(|&b| cp1252(b)));
+    }
+    (text, "UTF-8 (sebagian Windows-1252)")
 }
 
 fn decode_utf16(bytes: &[u8], to_unit: fn([u8; 2]) -> u16) -> Result<String, String> {
@@ -608,7 +724,8 @@ mod tests {
         .unwrap();
         assert_eq!(table.rows(), 3);
         assert_eq!(table.columns(), 4);
-        assert_eq!(table.cell(0, 1), "KTP\\  3263");
+        // Format Informix: backslash adalah escape, pindah baris jadi spasi.
+        assert_eq!(table.cell(0, 1), "KTP  3263");
         assert_eq!(table.cell(0, 2), "24");
         assert_eq!(table.cell(0, 3), "40300.0");
         assert_eq!(table.cell(1, 1), "KTP 1");
@@ -618,6 +735,41 @@ mod tests {
         assert_eq!(table.rows(), 3);
         assert_eq!(table.cell(0, 0), "a\\ \\ b");
         assert_eq!(table.cell(0, 2), "d");
+    }
+
+    #[test]
+    fn informix_escapes() {
+        let table = parse_bytes(
+            b"0|R4/X\r\\\n/KUB|q|\n1|A\\\\B|x|\n2|L.02166897.N\\\\||y|\n3|a\\|b|z|\n4|ARIBOWO\r\\\r\n|w|\r\n5|u\\\\\\\\\\\\|v|\n",
+        )
+        .unwrap();
+        assert_eq!(table.rows(), 6);
+        assert_eq!(table.columns(), 4);
+        // CR + \ + LF di dalam data: satu spasi, tanpa sisa CR/backslash.
+        assert_eq!(table.cell(0, 1), "R4/X /KUB");
+        assert_eq!(table.cell(0, 2), "q");
+        // \\ -> \
+        assert_eq!(table.cell(1, 1), "A\\B");
+        // \\ lalu delimiter asli: kolom kosong sesudahnya tetap ada.
+        assert_eq!(table.cell(2, 1), "L.02166897.N\\");
+        assert_eq!(table.cell(2, 2), "");
+        assert_eq!(table.cell(2, 3), "y");
+        // \| -> | sebagai data, kolom tidak bergeser.
+        assert_eq!(table.cell(3, 1), "a|b");
+        assert_eq!(table.cell(3, 2), "z");
+        // CR lalu \ + CRLF: satu record.
+        assert_eq!(table.cell(4, 1), "ARIBOWO");
+        assert_eq!(table.cell(4, 2), "w");
+        assert_eq!(table.cell(5, 1), "u\\\\\\");
+    }
+
+    #[test]
+    fn mixed_utf8_with_broken_bytes() {
+        // NBSP UTF-8 yang valid + satu byte C2 yatim (karakter terpotong).
+        let table = parse_bytes(b"HILUX\xc2\xa0\xc2\xa0|A|\nX \xc2|B|\n").unwrap();
+        assert_eq!(table.encoding, "UTF-8 (sebagian Windows-1252)");
+        assert_eq!(table.cell(0, 0), "HILUX");
+        assert_eq!(table.cell(1, 0), "X \u{c2}");
     }
 
     #[test]
