@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod csv;
 mod excel;
 mod table;
 mod value;
@@ -8,7 +9,7 @@ mod value;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
-    // Mode baris perintah: dat-to-excel <file...> [--out <folder>]
+    // Mode baris perintah: dat-to-excel <file...> [--out <folder>] [--csv | --csv-standar]
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
         std::process::exit(cli(&args));
@@ -37,11 +38,16 @@ fn cli(args: &[String]) -> i32 {
     use std::path::PathBuf;
 
     let mut out: Option<PathBuf> = None;
+    let mut csv_style: Option<csv::CsvStyle> = None;
     let mut inputs = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--out" {
             out = iter.next().map(PathBuf::from);
+        } else if arg == "--csv" {
+            csv_style = Some(csv::CsvStyle::ExcelIndonesia);
+        } else if arg == "--csv-standar" {
+            csv_style = Some(csv::CsvStyle::Standard);
         } else {
             inputs.push(PathBuf::from(arg));
         }
@@ -53,14 +59,19 @@ fn cli(args: &[String]) -> i32 {
             let profiles = value::profile_table(&table);
             let dir = out.clone().unwrap_or_else(|| input.parent().map(Into::into).unwrap_or_default());
             let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("hasil");
-            let path = dir.join(format!("{stem}.xlsx"));
+            let extension = if csv_style.is_some() { "csv" } else { "xlsx" };
+            let path = dir.join(format!("{stem}.{extension}"));
 
             for (i, p) in profiles.iter().enumerate() {
                 let resolved = excel::resolve(excel::ColumnType::Auto, p);
                 println!("  kolom {}: {}", i + 1, resolved.label());
             }
 
-            excel::convert(&table, &profiles, &[], &path, &mut |_| {}).map(|stats| (path, stats))
+            match csv_style {
+                Some(style) => csv::convert(&table, &profiles, &[], style, &path, &mut |_| {}),
+                None => excel::convert(&table, &profiles, &[], &path, &mut |_| {}),
+            }
+            .map(|stats| (path, stats))
         });
 
         match result {

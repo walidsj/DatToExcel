@@ -14,6 +14,7 @@ use eframe::egui::{
 };
 use rfd::FileDialog;
 
+use crate::csv::{self, CsvStyle};
 use crate::excel::{self, CellValue, ColumnType, Resolved};
 use crate::table::{Separator, Table, read_table_with_separator};
 use crate::value::{ColumnProfile, profile_table};
@@ -285,6 +286,56 @@ enum Message {
 // APLIKASI
 // ============================================================
 
+/// Format file hasil konversi.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum OutputFormat {
+    #[default]
+    Excel,
+    Csv(CsvStyle),
+}
+
+impl OutputFormat {
+    const ALL: [OutputFormat; 3] = [
+        OutputFormat::Excel,
+        OutputFormat::Csv(CsvStyle::ExcelIndonesia),
+        OutputFormat::Csv(CsvStyle::Standard),
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            OutputFormat::Excel => "Excel (.xlsx)",
+            OutputFormat::Csv(CsvStyle::ExcelIndonesia) => "CSV untuk Excel (;)",
+            OutputFormat::Csv(CsvStyle::Standard) => "CSV standar (,)",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            OutputFormat::Excel => "Angka dan tanggal diformat, file besar dipecah per 1.048.576 baris.",
+            OutputFormat::Csv(CsvStyle::ExcelIndonesia) => {
+                "Pemisah titik koma, desimal koma, tanggal dd/mm/yyyy. Langsung rapi di Excel Indonesia."
+            }
+            OutputFormat::Csv(CsvStyle::Standard) => {
+                "Pemisah koma, desimal titik, tanggal yyyy-mm-dd. Cocok untuk impor database/aplikasi."
+            }
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            OutputFormat::Excel => "xlsx",
+            OutputFormat::Csv(_) => "csv",
+        }
+    }
+
+    fn button_label(self) -> &'static str {
+        match self {
+            OutputFormat::Excel => "Konversi ke Excel",
+            OutputFormat::Csv(_) => "Konversi ke CSV",
+        }
+    }
+}
+
 pub struct App {
     files: Vec<FileSlot>,
     selected: usize,
@@ -292,6 +343,7 @@ pub struct App {
     column_types: Vec<ColumnType>,
     preview_rows: usize,
     output_dir: Option<PathBuf>,
+    output_format: OutputFormat,
     logs: Vec<LogEntry>,
     progress: f32,
     progress_status: String,
@@ -310,6 +362,7 @@ impl Default for App {
             column_types: Vec::new(),
             preview_rows: 50,
             output_dir: None,
+            output_format: OutputFormat::default(),
             logs: Vec::new(),
             progress: 0.0,
             progress_status: String::new(),
@@ -427,6 +480,7 @@ impl App {
         let files: Vec<Arc<DatFile>> = self.ready_files().cloned().collect();
         let column_types = self.column_types.clone();
         let output_dir = self.output_dir.clone();
+        let format = self.output_format;
         let tx = self.tx.clone();
 
         self.converting = true;
@@ -440,7 +494,11 @@ impl App {
             let mut done_rows = 0usize;
             // Perkiraan lama simpan relatif terhadap lama menulis baris;
             // diperbarui dari hasil nyata tiap file.
-            let mut save_ratio = 0.85_f32;
+            let mut save_ratio = match format {
+                OutputFormat::Excel => 0.85_f32,
+                // CSV ditulis langsung; menyimpan hanya mengosongkan buffer.
+                OutputFormat::Csv(_) => 0.02,
+            };
             let (mut ok, mut failed) = (0, 0);
 
             for file in &files {
@@ -456,7 +514,7 @@ impl App {
                     continue;
                 }
 
-                let output_path = unique_output_path(&dir, &file.path);
+                let output_path = unique_output_path(&dir, &file.path, format.extension());
                 let _ = tx.send(Message::Log(Level::Info, format!("Memproses {}…", file.name)));
 
                 // Bobot file sebanding jumlah barisnya; di dalam file, porsi
@@ -505,14 +563,27 @@ impl App {
                     }
                 };
 
-                let result = excel::convert(&file.table, &file.profiles, &column_types, &output_path, &mut on_progress);
+                let result = match format {
+                    OutputFormat::Excel => {
+                        excel::convert(&file.table, &file.profiles, &column_types, &output_path, &mut on_progress)
+                    }
+                    OutputFormat::Csv(style) => csv::convert(
+                        &file.table,
+                        &file.profiles,
+                        &column_types,
+                        style,
+                        &output_path,
+                        &mut on_progress,
+                    ),
+                };
 
                 if let Some((stop, handle)) = saver.take() {
                     stop.store(true, Ordering::Relaxed);
                     let _ = handle.join();
                     let total = write_started.elapsed().as_secs_f32();
                     if write_elapsed > 0.05 {
-                        save_ratio = ((total - write_elapsed) / write_elapsed).clamp(0.2, 3.0);
+                        let min = if format == OutputFormat::Excel { 0.2 } else { 0.01 };
+                        save_ratio = ((total - write_elapsed) / write_elapsed).clamp(min, 3.0);
                     }
                 }
                 let _ = tx.send(Message::Progress {
@@ -657,17 +728,17 @@ fn saving_fraction(ratio: f32) -> f32 {
     }
 }
 
-fn unique_output_path(output_dir: &Path, source_path: &Path) -> PathBuf {
+fn unique_output_path(output_dir: &Path, source_path: &Path, extension: &str) -> PathBuf {
     let stem = source_path
         .file_stem()
         .and_then(|name| name.to_str())
         .unwrap_or("hasil");
 
-    let mut candidate = output_dir.join(format!("{stem}.xlsx"));
+    let mut candidate = output_dir.join(format!("{stem}.{extension}"));
     let mut suffix = 1;
 
     while candidate.exists() {
-        candidate = output_dir.join(format!("{stem}_{suffix}.xlsx"));
+        candidate = output_dir.join(format!("{stem}_{suffix}.{extension}"));
         suffix += 1;
     }
 
@@ -971,6 +1042,24 @@ impl App {
         card(ui, |ui| {
             section_title(ui, "Konversi", None);
 
+            ui.label(RichText::new("Format output").small().color(palette::MUTED));
+            ui.add_enabled_ui(!self.converting, |ui| {
+                egui::ComboBox::from_id_salt("output_format")
+                    .width(ui.available_width())
+                    .selected_text(self.output_format.label())
+                    .show_ui(ui, |ui| {
+                        for format in OutputFormat::ALL {
+                            ui.selectable_value(&mut self.output_format, format, format.label())
+                                .on_hover_text(format.hint());
+                        }
+                    });
+            });
+            ui.add(
+                egui::Label::new(RichText::new(self.output_format.hint()).small().color(palette::MUTED))
+                    .wrap(),
+            );
+
+            ui.add_space(6.0);
             ui.label(RichText::new("Folder output").small().color(palette::MUTED));
             let output = self
                 .output_dir
@@ -992,7 +1081,7 @@ impl App {
 
             ui.add_space(8.0);
 
-            let label = if self.converting { "Mengonversi…" } else { "Konversi ke Excel" };
+            let label = if self.converting { "Mengonversi…" } else { self.output_format.button_label() };
             let enabled = !self.busy() && !self.files.is_empty();
             if convert_button(ui, enabled, self.converting, label).clicked() {
                 self.start_conversion();
