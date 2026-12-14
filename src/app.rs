@@ -15,7 +15,7 @@ use eframe::egui::{
 use rfd::FileDialog;
 
 use crate::csv::{self, CsvStyle};
-use crate::excel::{self, CellValue, ColumnType, Resolved};
+use crate::excel::{self, CellValue, ConvertStats, ColumnType, EXCEL_MAX_ROWS, Resolved, Split, SplitMode};
 use crate::table::{Separator, Table, read_table_with_separator};
 use crate::value::{ColumnProfile, profile_table};
 
@@ -311,7 +311,7 @@ impl OutputFormat {
 
     fn hint(self) -> &'static str {
         match self {
-            OutputFormat::Excel => "Angka dan tanggal diformat, file besar dipecah per 1.048.576 baris.",
+            OutputFormat::Excel => "Angka dan tanggal diformat sesuai tipe kolom.",
             OutputFormat::Csv(CsvStyle::ExcelIndonesia) => {
                 "Pemisah titik koma, desimal koma, tanggal dd/mm/yyyy. Langsung rapi di Excel Indonesia."
             }
@@ -344,6 +344,9 @@ pub struct App {
     preview_rows: usize,
     output_dir: Option<PathBuf>,
     output_format: OutputFormat,
+    /// Isi kolom input batas baris; diparse oleh `parse_row_limit`.
+    max_rows_text: String,
+    split_mode: SplitMode,
     logs: Vec<LogEntry>,
     progress: f32,
     progress_status: String,
@@ -363,6 +366,8 @@ impl Default for App {
             preview_rows: 50,
             output_dir: None,
             output_format: OutputFormat::default(),
+            max_rows_text: format_count(EXCEL_MAX_ROWS),
+            split_mode: SplitMode::default(),
             logs: Vec::new(),
             progress: 0.0,
             progress_status: String::new(),
@@ -472,6 +477,38 @@ impl App {
         }
     }
 
+    /// Pengaturan pemecahan dari input pengguna; CSV selalu satu file.
+    fn split(&self) -> Result<Split, String> {
+        if self.output_format != OutputFormat::Excel {
+            return Ok(Split::default());
+        }
+        let split = Split {
+            max_rows: parse_row_limit(&self.max_rows_text)?,
+            mode: self.split_mode,
+        };
+        for file in self.ready_files() {
+            split.parts(file.data_rows(), file.header)?;
+        }
+        Ok(split)
+    }
+
+    /// Ringkasan hasil pemecahan, mis. "→ 5 worksheet".
+    fn split_summary(&self, split: Split) -> Option<String> {
+        let parts = self
+            .ready_files()
+            .map(|file| split.parts(file.data_rows(), file.header).unwrap_or(1))
+            .collect::<Vec<_>>();
+        let total: usize = parts.iter().sum();
+        if parts.is_empty() {
+            return None;
+        }
+        Some(match split.mode {
+            SplitMode::Files => format!("Hasil: {} file Excel.", format_count(total)),
+            SplitMode::Sheets if parts.len() == 1 => format!("Hasil: 1 file Excel, {total} worksheet."),
+            SplitMode::Sheets => format!("Hasil: {} file Excel, total {total} worksheet.", parts.len()),
+        })
+    }
+
     fn start_conversion(&mut self) {
         if self.busy() || self.files.is_empty() {
             return;
@@ -481,6 +518,9 @@ impl App {
         let column_types = self.column_types.clone();
         let output_dir = self.output_dir.clone();
         let format = self.output_format;
+        let Ok(split) = self.split() else {
+            return;
+        };
         let tx = self.tx.clone();
 
         self.converting = true;
@@ -514,82 +554,119 @@ impl App {
                     continue;
                 }
 
-                let output_path = unique_output_path(&dir, &file.path, format.extension());
+                let ranges = match format {
+                    OutputFormat::Excel => split.file_ranges(file.table.rows(), file.header),
+                    OutputFormat::Csv(_) => Ok(vec![0..file.table.rows()]),
+                };
+                let ranges = match ranges {
+                    Ok(ranges) => ranges,
+                    Err(error) => {
+                        let _ = tx.send(Message::Log(
+                            Level::Error,
+                            format!("Gagal mengonversi {}: {error}", file.name),
+                        ));
+                        failed += 1;
+                        done_rows += file.table.rows();
+                        continue;
+                    }
+                };
+                let output_paths = unique_output_paths(&dir, &file.path, format.extension(), ranges.len());
                 let _ = tx.send(Message::Log(Level::Info, format!("Memproses {}…", file.name)));
 
-                // Bobot file sebanding jumlah barisnya; di dalam file, porsi
-                // menulis dan menyimpan dibagi sesuai perkiraan durasinya.
-                let base = done_rows as f32 / total_rows as f32;
-                let weight = file.table.rows() as f32 / total_rows as f32;
-                let write_share = 1.0 / (1.0 + save_ratio);
-                let output_name = output_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                let mut result = Ok(ConvertStats::default());
 
-                let write_started = Instant::now();
-                let mut write_elapsed = 0.0_f32;
-                let mut saver: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> = None;
+                for (rows, output_path) in ranges.into_iter().zip(&output_paths) {
+                    // Bobot sebanding jumlah baris; di dalam tiap file output, porsi
+                    // menulis dan menyimpan dibagi sesuai perkiraan durasinya.
+                    let base = (done_rows + rows.start) as f32 / total_rows as f32;
+                    let weight = rows.len() as f32 / total_rows as f32;
+                    let write_share = 1.0 / (1.0 + save_ratio);
+                    let output_name = output_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
 
-                let mut on_progress = |stage: excel::Stage| match stage {
-                    excel::Stage::Writing { rows, total } => {
-                        let fraction = rows as f32 / total.max(1) as f32;
-                        let _ = tx.send(Message::Progress {
-                            value: base + weight * write_share * fraction,
-                            status: format!("Menulis data {}…", file.name),
-                        });
+                    let write_started = Instant::now();
+                    let mut write_elapsed = 0.0_f32;
+                    let mut saver: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> = None;
+
+                    let mut on_progress = |stage: excel::Stage| match stage {
+                        excel::Stage::Writing { rows, total } => {
+                            let fraction = rows as f32 / total.max(1) as f32;
+                            let _ = tx.send(Message::Progress {
+                                value: base + weight * write_share * fraction,
+                                status: format!("Menulis {output_name}…"),
+                            });
+                        }
+                        excel::Stage::Saving => {
+                            write_elapsed = write_started.elapsed().as_secs_f32();
+                            let expected = (write_elapsed * save_ratio).max(0.05);
+                            let stop = Arc::new(AtomicBool::new(false));
+                            let flag = Arc::clone(&stop);
+                            let tx = tx.clone();
+                            let status = format!("Menyimpan {output_name}…");
+
+                            // Penyimpanan tidak melaporkan kemajuan; perkirakan dari waktu.
+                            let handle = thread::spawn(move || {
+                                let started = Instant::now();
+                                while !flag.load(Ordering::Relaxed) {
+                                    let fraction = saving_fraction(started.elapsed().as_secs_f32() / expected);
+                                    let _ = tx.send(Message::Progress {
+                                        value: base + weight * (write_share + (1.0 - write_share) * fraction),
+                                        status: status.clone(),
+                                    });
+                                    thread::sleep(std::time::Duration::from_millis(60));
+                                }
+                            });
+                            saver = Some((stop, handle));
+                        }
+                    };
+
+                    let written = match format {
+                        OutputFormat::Excel => {
+                            excel::convert(
+                                &file.table,
+                                &file.profiles,
+                                &column_types,
+                                split,
+                                rows,
+                                output_path,
+                                &mut on_progress,
+                            )
+                        }
+                        OutputFormat::Csv(style) => csv::convert(
+                            &file.table,
+                            &file.profiles,
+                            &column_types,
+                            style,
+                            output_path,
+                            &mut on_progress,
+                        ),
+                    };
+
+                    if let Some((stop, handle)) = saver.take() {
+                        stop.store(true, Ordering::Relaxed);
+                        let _ = handle.join();
+                        let total = write_started.elapsed().as_secs_f32();
+                        if write_elapsed > 0.05 {
+                            let min = if format == OutputFormat::Excel { 0.2 } else { 0.01 };
+                            save_ratio = ((total - write_elapsed) / write_elapsed).clamp(min, 3.0);
+                        }
                     }
-                    excel::Stage::Saving => {
-                        write_elapsed = write_started.elapsed().as_secs_f32();
-                        let expected = (write_elapsed * save_ratio).max(0.05);
-                        let stop = Arc::new(AtomicBool::new(false));
-                        let flag = Arc::clone(&stop);
-                        let tx = tx.clone();
-                        let status = format!("Menyimpan {output_name}…");
+                    let _ = tx.send(Message::Progress {
+                        value: base + weight,
+                        status: format!("Selesai {output_name}"),
+                    });
 
-                        // Penyimpanan tidak melaporkan kemajuan; perkirakan dari waktu.
-                        let handle = thread::spawn(move || {
-                            let started = Instant::now();
-                            while !flag.load(Ordering::Relaxed) {
-                                let fraction = saving_fraction(started.elapsed().as_secs_f32() / expected);
-                                let _ = tx.send(Message::Progress {
-                                    value: base + weight * (write_share + (1.0 - write_share) * fraction),
-                                    status: status.clone(),
-                                });
-                                thread::sleep(std::time::Duration::from_millis(60));
-                            }
-                        });
-                        saver = Some((stop, handle));
-                    }
-                };
-
-                let result = match format {
-                    OutputFormat::Excel => {
-                        excel::convert(&file.table, &file.profiles, &column_types, &output_path, &mut on_progress)
-                    }
-                    OutputFormat::Csv(style) => csv::convert(
-                        &file.table,
-                        &file.profiles,
-                        &column_types,
-                        style,
-                        &output_path,
-                        &mut on_progress,
-                    ),
-                };
-
-                if let Some((stop, handle)) = saver.take() {
-                    stop.store(true, Ordering::Relaxed);
-                    let _ = handle.join();
-                    let total = write_started.elapsed().as_secs_f32();
-                    if write_elapsed > 0.05 {
-                        let min = if format == OutputFormat::Excel { 0.2 } else { 0.01 };
-                        save_ratio = ((total - write_elapsed) / write_elapsed).clamp(min, 3.0);
+                    match (&mut result, written) {
+                        (Ok(total), Ok(stats)) => total.add(stats),
+                        (_, Err(error)) => {
+                            result = Err(format!("{output_name}: {error}"));
+                            break;
+                        }
+                        (Err(_), Ok(_)) => {}
                     }
                 }
-                let _ = tx.send(Message::Progress {
-                    value: base + weight,
-                    status: format!("Selesai {}", file.name),
-                });
 
                 match result {
                     Ok(stats) => {
@@ -601,11 +678,20 @@ impl App {
                         };
                         let _ = tx.send(Message::Log(
                             Level::Success,
-                            format!(
-                                "Berhasil: {} ({} baris{sheets})",
-                                output_path.display(),
-                                format_count(stats.rows)
-                            ),
+                            match output_paths.as_slice() {
+                                [first, .., last] => format!(
+                                    "Berhasil: {} file, {} s.d. {} ({} baris)",
+                                    format_count(output_paths.len()),
+                                    first.display(),
+                                    last.file_name().unwrap_or_default().to_string_lossy(),
+                                    format_count(stats.rows)
+                                ),
+                                paths => format!(
+                                    "Berhasil: {} ({} baris{sheets})",
+                                    paths[0].display(),
+                                    format_count(stats.rows)
+                                ),
+                            },
                         ));
 
                         if stats.text_fallbacks > 0 {
@@ -728,21 +814,45 @@ fn saving_fraction(ratio: f32) -> f32 {
     }
 }
 
-fn unique_output_path(output_dir: &Path, source_path: &Path, extension: &str) -> PathBuf {
+/// Path output untuk satu file sumber, satu per bagian. Bila salah satunya
+/// sudah ada, seluruh rangkaian memakai nama lain agar tidak ada yang tertimpa.
+fn unique_output_paths(output_dir: &Path, source_path: &Path, extension: &str, parts: usize) -> Vec<PathBuf> {
     let stem = source_path
         .file_stem()
         .and_then(|name| name.to_str())
         .unwrap_or("hasil");
+    let paths = |stem: &str| -> Vec<PathBuf> {
+        (0..parts)
+            .map(|part| output_dir.join(excel::part_file_name(stem, extension, part, parts)))
+            .collect()
+    };
 
-    let mut candidate = output_dir.join(format!("{stem}.{extension}"));
+    let mut candidate = paths(stem);
     let mut suffix = 1;
 
-    while candidate.exists() {
-        candidate = output_dir.join(format!("{stem}_{suffix}.{extension}"));
+    while candidate.iter().any(|path| path.exists()) {
+        candidate = paths(&format!("{stem}_{suffix}"));
         suffix += 1;
     }
 
     candidate
+}
+
+/// Batas baris dari input bebas: "500000", "500.000", "500,000" atau "500 000".
+fn parse_row_limit(text: &str) -> Result<usize, String> {
+    let invalid = || format!("Isi angka 1 sampai {}.", format_count(EXCEL_MAX_ROWS));
+    let groups: Vec<&str> = text.trim().split(['.', ',', ' ']).collect();
+    let digits = groups.iter().all(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()));
+    // Pemisah hanya sah sebagai ribuan, supaya "1.5" tidak terbaca 15.
+    let grouped = groups.len() == 1 || (groups[0].len() <= 3 && groups[1..].iter().all(|g| g.len() == 3));
+    if !digits || !grouped {
+        return Err(invalid());
+    }
+
+    match groups.concat().parse::<usize>() {
+        Ok(n) if (1..=EXCEL_MAX_ROWS).contains(&n) => Ok(n),
+        _ => Err(invalid()),
+    }
 }
 
 // ============================================================
@@ -1038,6 +1148,51 @@ impl App {
         });
     }
 
+    /// Batas baris per bagian dan cara memecahnya (khusus Excel).
+    fn split_options(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        ui.add_enabled_ui(!self.converting, |ui| {
+            ui.label(RichText::new("Baris data maksimal").small().color(palette::MUTED))
+                .on_hover_text("Baris judul tidak dihitung dan diulang di tiap bagian.");
+            ui.horizontal(|ui| {
+                let input = ui
+                    .scope(|ui| {
+                        // Garis tepi agar kolom input terlihat di atas kartu putih.
+                        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette::MUTED);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.max_rows_text)
+                                .desired_width(120.0)
+                                .background_color(palette::BG)
+                                .hint_text("mis. 500.000"),
+                        )
+                    })
+                    .inner;
+                if input.lost_focus()
+                    && let Ok(rows) = parse_row_limit(&self.max_rows_text)
+                {
+                    self.max_rows_text = format_count(rows);
+                }
+                if ui.button("Maksimum").on_hover_text("Batas Excel: 1.048.576 baris").clicked() {
+                    self.max_rows_text = format_count(EXCEL_MAX_ROWS);
+                }
+            });
+
+            ui.label(RichText::new("Jika melebihi batas, pecah menjadi").small().color(palette::MUTED));
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.split_mode, SplitMode::Sheets, "Worksheet");
+                ui.radio_value(&mut self.split_mode, SplitMode::Files, "File .xlsx");
+            });
+        });
+
+        let note = match self.split() {
+            Ok(split) => self.split_summary(split).map(|text| (text, palette::MUTED)),
+            Err(error) => Some((error, palette::ERROR)),
+        };
+        if let Some((text, color)) = note {
+            ui.add(egui::Label::new(RichText::new(text).small().color(color)).wrap());
+        }
+    }
+
     fn convert_card(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             section_title(ui, "Konversi", None);
@@ -1058,6 +1213,10 @@ impl App {
                 egui::Label::new(RichText::new(self.output_format.hint()).small().color(palette::MUTED))
                     .wrap(),
             );
+
+            if self.output_format == OutputFormat::Excel {
+                self.split_options(ui);
+            }
 
             ui.add_space(6.0);
             ui.label(RichText::new("Folder output").small().color(palette::MUTED));
@@ -1082,7 +1241,7 @@ impl App {
             ui.add_space(8.0);
 
             let label = if self.converting { "Mengonversi…" } else { self.output_format.button_label() };
-            let enabled = !self.busy() && !self.files.is_empty();
+            let enabled = !self.busy() && !self.files.is_empty() && self.split().is_ok();
             if convert_button(ui, enabled, self.converting, label).clicked() {
                 self.start_conversion();
             }
@@ -1440,6 +1599,34 @@ mod tests {
 
         assert!(removed > 0, "tombol × tidak pernah menghapus file");
         assert!(selected_other > 0, "klik kartu tidak pernah memilih file");
+    }
+
+    #[test]
+    fn row_limit_input() {
+        for text in ["500000", "500.000", "500,000", " 500 000 "] {
+            assert_eq!(parse_row_limit(text), Ok(500_000), "{text}");
+        }
+        assert_eq!(parse_row_limit("1.048.576"), Ok(EXCEL_MAX_ROWS));
+        for text in ["", "0", "1.5", "abc", "-5", "1.048.577", "99999999999999999999999"] {
+            assert!(parse_row_limit(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn output_paths_never_overwrite() {
+        let dir = std::env::temp_dir().join(format!("dat-to-excel-paths-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a_bagian2.xlsx"), b"x").unwrap();
+
+        let names = |parts| -> Vec<String> {
+            unique_output_paths(&dir, Path::new("a.dat"), "xlsx", parts)
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(names(1), ["a.xlsx"]);
+        assert_eq!(names(2), ["a_1_bagian1.xlsx", "a_1_bagian2.xlsx"]);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

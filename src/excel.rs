@@ -1,5 +1,6 @@
 //! Penentuan format kolom dan penulisan workbook Excel.
 
+use std::ops::Range;
 use std::path::Path;
 
 use chrono::{Datelike, Timelike};
@@ -11,7 +12,12 @@ use crate::value::{
 };
 
 /// Batas baris per worksheet Excel.
-const EXCEL_MAX_ROWS: usize = 1_048_576;
+pub const EXCEL_MAX_ROWS: usize = 1_048_576;
+
+/// Pengaman agar batas baris yang terlalu kecil tidak menghasilkan ribuan
+/// sheet (tiap sheet memegang satu file sementara) atau ribuan file.
+const MAX_SHEETS: usize = 200;
+const MAX_FILES: usize = 1_000;
 
 // ============================================================
 // TIPE KOLOM PILIHAN PENGGUNA
@@ -288,12 +294,94 @@ fn excel_datetime(value: &DateValue) -> Option<ExcelDateTime> {
 // KONVERSI
 // ============================================================
 
+/// Cara memecah data yang melebihi batas baris.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SplitMode {
+    #[default]
+    Sheets,
+    Files,
+}
+
+/// Batas baris data (tanpa baris judul) per worksheet atau per file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Split {
+    pub max_rows: usize,
+    pub mode: SplitMode,
+}
+
+impl Default for Split {
+    fn default() -> Self {
+        Self { max_rows: EXCEL_MAX_ROWS, mode: SplitMode::default() }
+    }
+}
+
+impl Split {
+    /// Baris judul diulang di tiap sheet, jadi ikut memakan jatah Excel.
+    fn per_sheet(self, header: bool) -> usize {
+        self.max_rows.clamp(1, EXCEL_MAX_ROWS - usize::from(header))
+    }
+
+    /// Jumlah bagian (sheet atau file, sesuai `mode`) untuk `data_rows` baris.
+    pub fn parts(self, data_rows: usize, header: bool) -> Result<usize, String> {
+        let parts = data_rows.div_ceil(self.per_sheet(header)).max(1);
+        let (limit, unit) = match self.mode {
+            SplitMode::Sheets => (MAX_SHEETS, "worksheet"),
+            SplitMode::Files => (MAX_FILES, "file"),
+        };
+        if parts > limit {
+            return Err(format!(
+                "Batas baris terlalu kecil: menghasilkan {parts} {unit} (maksimal {limit})."
+            ));
+        }
+        Ok(parts)
+    }
+
+    /// Rentang baris tabel untuk tiap file output.
+    pub fn file_ranges(self, table_rows: usize, header: bool) -> Result<Vec<Range<usize>>, String> {
+        let start = usize::from(header).min(table_rows);
+        let parts = self.parts(table_rows - start, header)?;
+        if self.mode == SplitMode::Sheets {
+            return Ok(vec![start..table_rows]);
+        }
+
+        let size = self.per_sheet(header);
+        Ok((0..parts)
+            .map(|part| {
+                let first = start + part * size;
+                first..(first + size).min(table_rows)
+            })
+            .collect())
+    }
+}
+
+/// Nama file output; bagian diberi nomor bila hasilnya lebih dari satu file.
+pub fn part_file_name(stem: &str, extension: &str, part: usize, parts: usize) -> String {
+    if parts <= 1 {
+        return format!("{stem}.{extension}");
+    }
+    // Nomor berpanjang sama agar urut di Explorer.
+    let width = parts.to_string().len();
+    format!("{stem}_bagian{:0width$}.{extension}", part + 1)
+}
+
+#[derive(Default)]
 pub struct ConvertStats {
     pub rows: usize,
     pub sheets: usize,
     /// Nilai di kolom bertipe angka/tanggal yang gagal di-parse dan ditulis sebagai teks.
     pub text_fallbacks: usize,
     pub fallback_examples: Vec<String>,
+}
+
+impl ConvertStats {
+    /// Gabungkan hasil bagian berikutnya.
+    pub fn add(&mut self, other: ConvertStats) {
+        self.rows += other.rows;
+        self.sheets += other.sheets;
+        self.text_fallbacks += other.text_fallbacks;
+        self.fallback_examples.extend(other.fallback_examples);
+        self.fallback_examples.truncate(5);
+    }
 }
 
 /// Tahap konversi yang dilaporkan ke pemanggil.
@@ -309,10 +397,14 @@ pub fn has_header(profiles: &[ColumnProfile]) -> bool {
     profiles.iter().any(|p| p.header_mismatch)
 }
 
+/// Tulis baris tabel `rows` ke satu workbook; dipecah per sheet bila melebihi
+/// batas `split`. Baris judul (bila ada) diulang di tiap sheet.
 pub fn convert(
     table: &Table,
     profiles: &[ColumnProfile],
     column_types: &[ColumnType],
+    split: Split,
+    rows: Range<usize>,
     output_path: &Path,
     progress: &mut dyn FnMut(Stage),
 ) -> Result<ConvertStats, String> {
@@ -344,9 +436,8 @@ pub fn convert(
 
     let widths = column_widths(table, profiles, &resolved, header);
 
-    let data_start = usize::from(header);
-    let data_rows = table.rows() - data_start;
-    let per_sheet = EXCEL_MAX_ROWS - data_start;
+    let data_rows = rows.len();
+    let per_sheet = split.per_sheet(header);
     let sheet_count = data_rows.div_ceil(per_sheet).max(1);
 
     let mut workbook = Workbook::new();
@@ -380,8 +471,8 @@ pub fn convert(
             excel_row = 1;
         }
 
-        let first = data_start + sheet * per_sheet;
-        let last = (first + per_sheet).min(table.rows());
+        let first = rows.start + sheet * per_sheet;
+        let last = (first + per_sheet).min(rows.end);
 
         for row in first..last {
             for col in 0..columns {
@@ -389,6 +480,7 @@ pub fn convert(
                     worksheet,
                     excel_row,
                     col as u16,
+                    row,
                     table.cell(row, col),
                     resolved[col],
                     &profiles[col],
@@ -400,10 +492,11 @@ pub fn convert(
 
             excel_row += 1;
 
-            if (row + 1) % 2_000 == 0 {
+            let done = row + 1 - rows.start;
+            if done % 2_000 == 0 {
                 progress(Stage::Writing {
-                    rows: row + 1,
-                    total: table.rows(),
+                    rows: done,
+                    total: data_rows,
                 });
             }
         }
@@ -416,8 +509,8 @@ pub fn convert(
     }
 
     progress(Stage::Writing {
-        rows: table.rows(),
-        total: table.rows(),
+        rows: data_rows,
+        total: data_rows,
     });
     progress(Stage::Saving);
 
@@ -430,6 +523,7 @@ fn write_cell(
     worksheet: &mut Worksheet,
     row: u32,
     col: u16,
+    source_row: usize,
     raw: &str,
     resolved: Resolved,
     profile: &ColumnProfile,
@@ -455,7 +549,7 @@ fn write_cell(
             if resolved != Resolved::Text {
                 stats.text_fallbacks += 1;
                 if stats.fallback_examples.len() < 5 {
-                    stats.fallback_examples.push(format!("baris {}, kolom {}: \"{text}\"", row + 1, col + 1));
+                    stats.fallback_examples.push(format!("baris {}, kolom {}: \"{text}\"", source_row + 1, col + 1));
                 }
             }
             worksheet.write_string(row, col, text)?;
@@ -534,11 +628,39 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("out.xlsx");
 
-        let stats = convert(&table, &profiles, &[], &path, &mut |_| {}).unwrap();
+        let stats = convert(&table, &profiles, &[], Split::default(), 1..table.rows(), &path, &mut |_| {}).unwrap();
         assert_eq!(stats.rows, 2);
         assert_eq!(stats.text_fallbacks, 0);
         assert!(std::fs::metadata(&path).unwrap().len() > 0);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn split_ranges() {
+        let split = |max_rows, mode| Split { max_rows, mode };
+
+        // Judul di baris 0 tidak dihitung; semua baris data tercakup sekali.
+        assert_eq!(split(2, SplitMode::Files).file_ranges(6, true).unwrap(), vec![1..3, 3..5, 5..6]);
+        assert_eq!(split(5, SplitMode::Files).file_ranges(6, true).unwrap(), vec![1..6]);
+        assert_eq!(split(3, SplitMode::Files).file_ranges(6, false).unwrap(), vec![0..3, 3..6]);
+        assert_eq!(split(2, SplitMode::Sheets).file_ranges(6, true).unwrap(), vec![1..6]);
+        assert_eq!(split(2, SplitMode::Sheets).parts(5, true).unwrap(), 3);
+        assert_eq!(split(2, SplitMode::Files).file_ranges(1, true).unwrap(), vec![1..1]);
+
+        // Batas penuh Excel: judul mengurangi jatah satu baris.
+        let full = Split::default();
+        assert_eq!(full.parts(EXCEL_MAX_ROWS, false).unwrap(), 1);
+        assert_eq!(full.parts(EXCEL_MAX_ROWS, true).unwrap(), 2);
+
+        assert!(split(1, SplitMode::Sheets).parts(MAX_SHEETS + 1, false).is_err());
+        assert!(split(1, SplitMode::Files).parts(MAX_FILES + 1, false).is_err());
+    }
+
+    #[test]
+    fn part_names() {
+        assert_eq!(part_file_name("a", "xlsx", 0, 1), "a.xlsx");
+        assert_eq!(part_file_name("a", "xlsx", 1, 3), "a_bagian2.xlsx");
+        assert_eq!(part_file_name("a", "xlsx", 1, 12), "a_bagian02.xlsx");
     }
 
     #[test]

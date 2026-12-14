@@ -10,6 +10,7 @@ use eframe::egui;
 
 fn main() -> eframe::Result<()> {
     // Mode baris perintah: dat-to-excel <file...> [--out <folder>] [--csv | --csv-standar]
+    //   [--maks-baris <n>] [--pecah-file]
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
         std::process::exit(cli(&args));
@@ -39,6 +40,7 @@ fn cli(args: &[String]) -> i32 {
 
     let mut out: Option<PathBuf> = None;
     let mut csv_style: Option<csv::CsvStyle> = None;
+    let mut split = excel::Split::default();
     let mut inputs = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -48,6 +50,16 @@ fn cli(args: &[String]) -> i32 {
             csv_style = Some(csv::CsvStyle::ExcelIndonesia);
         } else if arg == "--csv-standar" {
             csv_style = Some(csv::CsvStyle::Standard);
+        } else if arg == "--maks-baris" {
+            match iter.next().and_then(|n| n.parse().ok()) {
+                Some(n) if (1..=excel::EXCEL_MAX_ROWS).contains(&n) => split.max_rows = n,
+                _ => {
+                    eprintln!("--maks-baris harus 1 sampai {}", excel::EXCEL_MAX_ROWS);
+                    return 2;
+                }
+            }
+        } else if arg == "--pecah-file" {
+            split.mode = excel::SplitMode::Files;
         } else {
             inputs.push(PathBuf::from(arg));
         }
@@ -59,33 +71,43 @@ fn cli(args: &[String]) -> i32 {
             let profiles = value::profile_table(&table);
             let dir = out.clone().unwrap_or_else(|| input.parent().map(Into::into).unwrap_or_default());
             let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("hasil");
-            let extension = if csv_style.is_some() { "csv" } else { "xlsx" };
-            let path = dir.join(format!("{stem}.{extension}"));
 
             for (i, p) in profiles.iter().enumerate() {
                 let resolved = excel::resolve(excel::ColumnType::Auto, p);
                 println!("  kolom {}: {}", i + 1, resolved.label());
             }
 
-            match csv_style {
-                Some(style) => csv::convert(&table, &profiles, &[], style, &path, &mut |_| {}),
-                None => excel::convert(&table, &profiles, &[], &path, &mut |_| {}),
+            if let Some(style) = csv_style {
+                let path = dir.join(format!("{stem}.csv"));
+                return csv::convert(&table, &profiles, &[], style, &path, &mut |_| {}).map(|stats| vec![(path, stats)]);
             }
-            .map(|stats| (path, stats))
+
+            let ranges = split.file_ranges(table.rows(), excel::has_header(&profiles))?;
+            let parts = ranges.len();
+            ranges
+                .into_iter()
+                .enumerate()
+                .map(|(part, rows)| {
+                    let path = dir.join(excel::part_file_name(stem, "xlsx", part, parts));
+                    excel::convert(&table, &profiles, &[], split, rows, &path, &mut |_| {}).map(|stats| (path, stats))
+                })
+                .collect()
         });
 
         match result {
-            Ok((path, stats)) => {
-                println!(
-                    "{} -> {} ({} baris, {} sheet, {} fallback teks)",
-                    input.display(),
-                    path.display(),
-                    stats.rows,
-                    stats.sheets,
-                    stats.text_fallbacks
-                );
-                for example in stats.fallback_examples {
-                    println!("    {example}");
+            Ok(outputs) => {
+                for (path, stats) in outputs {
+                    println!(
+                        "{} -> {} ({} baris, {} sheet, {} fallback teks)",
+                        input.display(),
+                        path.display(),
+                        stats.rows,
+                        stats.sheets,
+                        stats.text_fallbacks
+                    );
+                    for example in stats.fallback_examples {
+                        println!("    {example}");
+                    }
                 }
             }
             Err(error) => {
